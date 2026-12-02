@@ -19,6 +19,7 @@
 //! caller without an interactive stdin supply the code once Apple sends it.
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     process::ExitCode,
     time::{Duration, Instant},
@@ -28,7 +29,12 @@ use keyring::Entry;
 
 use idevice::{
     IdeviceService,
+    afc::opcode::AfcFopenMode,
+    house_arrest::HouseArrestClient,
+    installation_proxy::InstallationProxyClient,
     lockdown::LockdownClient,
+    provider::{IdeviceProvider, UsbmuxdProvider},
+    remote_pairing::{RemotePairingLockdownService, RpPairingFile},
     usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdConnection},
 };
 use isideload::{
@@ -380,10 +386,332 @@ async fn account_cmd(a: &Args) -> Result<Value, String> {
     }
 }
 
+/// Sign an IPA for the team without a device attached and return the signed bundle's
+/// path (a temp dir), so it can be packed and installed elsewhere. With `--udid` the
+/// device is registered on the team first, as `install` does, so the profile names it.
+async fn sign(a: &Args) -> Result<Value, String> {
+    use isideload::dev::devices::DevicesApi;
+    let ipa = a.positional.first().ok_or("sign needs an IPA path")?;
+    let mut sl = login(a).await?;
+    let team = sl.get_team().await.map_err(|e| format!("{e:?}"))?;
+    if let Some(udid) = &a.udid {
+        sl.get_dev_session()
+            .ensure_device_registered(&team, "iPhone", udid, None)
+            .await
+            .map_err(|e| format!("device registration failed: {e:?}"))?;
+    }
+    let (app, special) = sl
+        .sign_app(
+            PathBuf::from(ipa),
+            Some(team),
+            true,
+            None::<fn(f32) -> std::future::Ready<()>>,
+            None,
+            a.udid.as_deref(),
+        )
+        .await
+        .map_err(|e| format!("sign failed: {e:?}"))?;
+    Ok(json!({"signed_app": app, "special": special.is_some()}))
+}
+
+/// A device's pairing file, with the connection it was built over.
+struct DevicePairing {
+    udid: String,
+    provider: UsbmuxdProvider,
+    file: plist::Dictionary,
+    version: String,
+    has_rppairing: bool,
+}
+
+/// Builds the device's pairing file as the GUI does (`pairing_file` in src-tauri): the
+/// lockdown pair record with wifi debugging enabled, merged with a RemotePairing record on
+/// iOS 17.4 and later.
+async fn device_pairing(a: &Args) -> Result<DevicePairing, String> {
+    let udid = a.udid.clone().ok_or("--udid is required")?;
+    let mut mux = UsbmuxdConnection::default()
+        .await
+        .map_err(|e| e.to_string())?;
+    let device = mux
+        .get_device(&udid)
+        .await
+        .map_err(|e| format!("Failed to get device: {e}"))?;
+    let provider = device.to_provider(
+        UsbmuxdAddr::from_env_var().map_err(|e| e.to_string())?,
+        "iloader-cli",
+    );
+    let mut pairing = mux
+        .get_pair_record(&udid)
+        .await
+        .map_err(|e| format!("Failed to get pairing record: {e}"))?;
+    pairing.udid = Some(udid.clone());
+
+    let mut lc = LockdownClient::connect(&provider)
+        .await
+        .map_err(|e| format!("Failed to connect to lockdown: {e}"))?;
+    lc.start_session(&pairing)
+        .await
+        .map_err(|e| format!("Failed to start lockdown session: {e}"))?;
+    lc.set_value(
+        "EnableWifiDebugging",
+        true.into(),
+        Some("com.apple.mobile.wireless_lockdown"),
+    )
+    .await
+    .map_err(|e| format!("Failed to enable wifi debugging: {e}"))?;
+    let version: String = lc
+        .get_value(Some("ProductVersion"), None)
+        .await
+        .map_err(|e| format!("Failed to read iOS version: {e}"))?
+        .as_string()
+        .unwrap_or_default()
+        .to_string();
+
+    let mut file: plist::Dictionary =
+        plist::from_bytes(&pairing.serialize().map_err(|e| e.to_string())?)
+            .map_err(|e| format!("Failed to parse pairing record: {e}"))?;
+    // RemotePairing exists only on iOS 17.4+.
+    let has_rppairing = !is_ios_version_below(&version, 17, 4);
+    if has_rppairing {
+        file.extend(rppairing(&a.data_dir, &udid, &provider).await?);
+    }
+    Ok(DevicePairing {
+        udid,
+        provider,
+        file,
+        version,
+        has_rppairing,
+    })
+}
+
+/// Writes the device's pairing file to the output path, like the GUI's Export button.
+async fn export_pairing(a: &Args) -> Result<Value, String> {
+    let out = a
+        .positional
+        .first()
+        .ok_or("export-pairing needs an output path")?;
+    let pairing = device_pairing(a).await?;
+    plist::to_file_xml(out, &pairing.file)
+        .map_err(|e| format!("Failed to write pairing file: {e}"))?;
+    Ok(json!({
+        "exported": out, "udid": pairing.udid, "version": pairing.version,
+        "rppairing": pairing.has_rppairing}))
+}
+
+/// Apps that read a pairing file, with the path(s) under their Documents folder where it
+/// goes (`;`-separated). Same list as `PAIRING_APPS` in src-tauri's `pairing.rs`.
+const PAIRING_APPS: &[(&str, &str)] = &[
+    (
+        "SideStore",
+        "ALTPairingFile.mobiledevicepairing;PairingFile_RemoteRP.plist;PairingFile_Lockdown.plist",
+    ),
+    (
+        "LiveContainer",
+        "SideStore/Documents/ALTPairingFile.mobiledevicepairing",
+    ),
+    ("Feather", "pairingFile.plist"),
+    ("StikDebug", "pairingFile.plist"),
+    ("StikDebug (Sideloaded)", "pairingFile.plist"),
+    ("StikTest", "stiktest_pairing.plist"),
+    ("Protokolle", "pairingFile.plist"),
+    ("Antrag", "pairingFile.plist"),
+    ("SparseBox", "pairingFile.plist"),
+    ("StikStore", "pairingFile.plist"),
+    ("ByeTunes", "pairing file/pairingFile.plist"),
+    ("Reynard", "pairingFile.plist"),
+    ("PanicAnalyzer", "pairingFile.plist"),
+];
+
+struct PairingApp {
+    name: String,
+    bundle_id: String,
+    path: &'static str,
+}
+
+/// Lists the installed apps from `PAIRING_APPS`, in that order (`installed_pairing_apps`
+/// in src-tauri).
+async fn installed_pairing_apps(provider: &UsbmuxdProvider) -> Result<Vec<PairingApp>, String> {
+    let mut proxy = InstallationProxyClient::connect(provider)
+        .await
+        .map_err(|e| format!("Failed to connect to installation proxy: {e}"))?;
+    let apps = proxy
+        .get_apps(Some("User"), None)
+        .await
+        .map_err(|e| format!("Failed to get installed apps: {e}"))?;
+    let mut installed: HashMap<String, String> = HashMap::new();
+    for (bundle_id, app) in apps {
+        let name = app
+            .as_dictionary()
+            .and_then(|x| x.get("CFBundleDisplayName").and_then(|x| x.as_string()))
+            .ok_or("Failed to parse installed apps")?;
+        if PAIRING_APPS.iter().any(|(known, _)| *known == name) {
+            let name = if bundle_id.contains("com.stik.stikdebug") {
+                format!("{name} (Sideloaded)")
+            } else {
+                name.to_string()
+            };
+            installed.insert(name, bundle_id);
+        }
+    }
+    Ok(PAIRING_APPS
+        .iter()
+        .filter_map(|(name, path)| {
+            installed.remove(*name).map(|bundle_id| PairingApp {
+                name: name.to_string(),
+                bundle_id,
+                path,
+            })
+        })
+        .collect())
+}
+
+async fn pairing_apps(a: &Args) -> Result<Value, String> {
+    let udid = a.udid.clone().ok_or("--udid is required")?;
+    let mut mux = UsbmuxdConnection::default()
+        .await
+        .map_err(|e| e.to_string())?;
+    let device = mux
+        .get_device(&udid)
+        .await
+        .map_err(|e| format!("Failed to get device: {e}"))?;
+    let provider = device.to_provider(
+        UsbmuxdAddr::from_env_var().map_err(|e| e.to_string())?,
+        "iloader-cli",
+    );
+    let apps = installed_pairing_apps(&provider).await?;
+    Ok(json!(
+        apps.iter()
+            .map(|x| json!({"name": x.name, "bundleId": x.bundle_id, "path": x.path}))
+            .collect::<Vec<_>>()
+    ))
+}
+
+/// Writes the device's pairing file into an installed app's Documents folder, like the
+/// GUI's Place button (`place_pairing_cmd` in src-tauri). The app is matched by its name
+/// from `pairing-apps` or its bundle id.
+async fn place_pairing(a: &Args) -> Result<Value, String> {
+    let target = a
+        .positional
+        .first()
+        .ok_or("place-pairing needs an app name or bundle id")?;
+    let pairing = device_pairing(a).await?;
+    let app = installed_pairing_apps(&pairing.provider)
+        .await?
+        .into_iter()
+        .find(|x| x.name == *target || x.bundle_id == *target)
+        .ok_or_else(|| format!("{target} is not an installed pairing app (see pairing-apps)"))?;
+    let mut bytes = Vec::new();
+    plist::to_writer_xml(&mut bytes, &pairing.file).map_err(|e| e.to_string())?;
+
+    let house_arrest = HouseArrestClient::connect(&pairing.provider)
+        .await
+        .map_err(|e| format!("Failed to connect to house arrest: {e}"))?;
+    let mut afc = house_arrest
+        .vend_documents(app.bundle_id.clone())
+        .await
+        .map_err(|e| format!("Failed to vend documents: {e}"))?;
+    let paths: Vec<&str> = app
+        .path
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    for path in &paths {
+        let dir = path.rsplit_once('/').map(|x| x.0).unwrap_or("");
+        afc.mk_dir(format!("/Documents/{dir}"))
+            .await
+            .map_err(|e| format!("Failed to create Documents directory: {e}"))?;
+        let mut file = afc
+            .open(format!("/Documents/{path}"), AfcFopenMode::Wr)
+            .await
+            .map_err(|e| format!("Failed to open file on device: {e}"))?;
+        file.write_entire(&bytes)
+            .await
+            .map_err(|e| format!("Failed to write pairing file: {e}"))?;
+        file.close()
+            .await
+            .map_err(|e| format!("Failed to close file: {e}"))?;
+    }
+    Ok(json!({
+        "placed": app.name, "bundleId": app.bundle_id, "paths": paths,
+        "udid": pairing.udid, "rppairing": pairing.has_rppairing}))
+}
+
+/// Returns the RemotePairing record cached in `data_dir` for `udid`, pairing a new one when
+/// none is cached or the cached one is unreadable. Caching it (and the host label it was
+/// made under) keeps repeat exports from piling up host pairings on the device. The cache
+/// is the helper's own; the GUI keeps its record in the OS keyring.
+async fn rppairing(
+    data_dir: &Path,
+    udid: &str,
+    provider: &dyn IdeviceProvider,
+) -> Result<plist::Dictionary, String> {
+    std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
+    let storage = FsStorage::new(data_dir.to_path_buf());
+    let cache_key = format!("rppairing1.1_file_{udid}");
+    if let Some(cached) = storage
+        .retrieve_data(&cache_key)
+        .map_err(|e| format!("Failed to read cached RPPairing: {e:?}"))?
+    {
+        match plist::from_bytes(&cached) {
+            Ok(dict) => return Ok(dict),
+            Err(e) => eprintln!("Cached RPPairing is invalid, regenerating: {e}"),
+        }
+    }
+
+    let label_key = format!("host_label_{udid}");
+    let hostname = match storage
+        .retrieve_data(&label_key)
+        .map_err(|e| format!("Failed to read pairing hostname: {e:?}"))?
+    {
+        Some(bytes) => String::from_utf8(bytes)
+            .map_err(|e| format!("Stored pairing hostname is invalid: {e}"))?,
+        None => {
+            let id = uuid::Uuid::new_v4().simple().to_string();
+            let hostname = format!("iloader-{}", &id[..6]);
+            storage
+                .store_data(&label_key, hostname.as_bytes())
+                .map_err(|e| format!("Failed to store pairing hostname: {e:?}"))?;
+            hostname
+        }
+    };
+
+    let service = RemotePairingLockdownService::connect(provider)
+        .await
+        .map_err(|e| format!("Failed to connect to remote pairing: {e}"))?;
+    let mut client = service
+        .into_client(&hostname)
+        .map_err(|e| format!("Failed to start remote pairing: {e}"))?;
+    let mut file = RpPairingFile::generate(&hostname);
+    client
+        .connect(&mut file, async || "000000".to_string())
+        .await
+        .map_err(|e| format!("Remote pairing failed: {e}"))?;
+    let bytes = file.to_bytes();
+    let dict = plist::from_bytes(&bytes).map_err(|e| format!("Invalid RPPairing plist: {e}"))?;
+    storage
+        .store_data(&cache_key, &bytes)
+        .map_err(|e| format!("Failed to cache RPPairing: {e:?}"))?;
+    Ok(dict)
+}
+
+/// Compares the leading digits of the first two components of an iOS version string,
+/// treating missing or non-numeric components as 0 (as src-tauri's `pairing.rs` does).
+fn is_ios_version_below(version: &str, major: u32, minor: u32) -> bool {
+    let mut parts = version.split('.').map(|part| {
+        let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse::<u32>().unwrap_or(0)
+    });
+    (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) < (major, minor)
+}
+
 async fn run(a: &Args) -> Result<Value, String> {
     match a.cmd.as_str() {
         "devices" => list_devices().await,
         "install" => install(a).await,
+        "export-pairing" => export_pairing(a).await,
+        "pairing-apps" => pairing_apps(a).await,
+        "place-pairing" => place_pairing(a).await,
+        "sign" => sign(a).await,
         "certs" | "revoke-cert" | "app-ids" | "delete-app-id" => account_cmd(a).await,
         other => Err(format!("unknown command: {other}")),
     }
@@ -416,5 +744,22 @@ async fn main() -> ExitCode {
             println!("{}", json!({"ok": false, "error": e}));
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_ios_version_below;
+
+    #[test]
+    fn version_threshold_for_rppairing() {
+        assert!(is_ios_version_below("17.3.1", 17, 4));
+        assert!(is_ios_version_below("16.7", 17, 4));
+        assert!(!is_ios_version_below("17.4", 17, 4));
+        assert!(!is_ios_version_below("18.0b2", 17, 4));
+        assert!(
+            is_ios_version_below("", 17, 4),
+            "an unknown version must skip RPPairing"
+        );
     }
 }

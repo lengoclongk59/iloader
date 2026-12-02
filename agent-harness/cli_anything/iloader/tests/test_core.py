@@ -133,6 +133,32 @@ class TestBackend:
             backend.find_helper()
 
 
+class TestPackSignedApp:
+    def test_packs_and_keeps_modes(self, tmp_path):
+        src = tmp_path / "src.ipa"
+        with zipfile.ZipFile(src, "w") as zf:
+            exe = zipfile.ZipInfo("Payload/Example.app/Example")
+            exe.external_attr = 0o100755 << 16
+            zf.writestr(exe, b"bin")
+        app = tmp_path / "src.ipa_extracted" / "Payload" / "Example.app"
+        (app / "_CodeSignature").mkdir(parents=True)
+        (app / "Example").write_bytes(b"signed-bin")
+        (app / "_CodeSignature" / "CodeResources").write_bytes(b"sig")
+        (app / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "com.x.TEAM"}))
+        out = tmp_path / "out.ipa"
+        info = ipa_mod.pack_signed_app(str(app), str(src), str(out))
+        assert info["bundle_id"] == "com.x.TEAM"
+        with zipfile.ZipFile(out) as zf:
+            assert zf.read("Payload/Example.app/Example") == b"signed-bin"
+            assert zf.getinfo("Payload/Example.app/Example").external_attr >> 16 == 0o100755
+            assert zf.getinfo("Payload/Example.app/_CodeSignature/CodeResources").external_attr >> 16 == 0o644
+        assert not (tmp_path / "src.ipa_extracted").exists()
+
+    def test_rejects_unexpected_location(self, tmp_path):
+        with pytest.raises(ValueError, match="Unexpected"):
+            ipa_mod.pack_signed_app(str(tmp_path), str(tmp_path / "x.ipa"), str(tmp_path / "o.ipa"))
+
+
 class TestCli:
     def _run(self, sess_path, *args):
         from cli_anything.iloader import iloader_cli
@@ -159,6 +185,38 @@ class TestCli:
         r = self._run(sess_path, "--json", "account", "revoke-cert", "123")
         assert r.exit_code == 1
         assert "--yes" in r.output
+
+    def test_export_pairing_without_device(self, sess_path, tmp_path):
+        r = self._run(sess_path, "--json", "device", "export-pairing", str(tmp_path / "p.plist"))
+        assert r.exit_code == 1
+        assert "No device" in r.output
+
+    def test_export_pairing_refuses_overwrite(self, sess_path, tmp_path):
+        out = tmp_path / "p.plist"
+        out.write_text("keep me")
+        r = self._run(sess_path, "--json", "device", "export-pairing", str(out), "--udid", "X")
+        assert r.exit_code == 1
+        assert "--force" in r.output
+        assert out.read_text() == "keep me"
+
+    def test_sign_refuses_overwrite(self, sess_path, tmp_path):
+        p = make_ipa(tmp_path / "a.ipa")
+        (tmp_path / "a-signed.ipa").write_text("keep me")
+        r = self._run(sess_path, "--json", "sign", p)
+        assert r.exit_code == 1
+        assert "--force" in r.output
+        assert (tmp_path / "a-signed.ipa").read_text() == "keep me"
+
+    def test_sign_without_account(self, sess_path, tmp_path):
+        p = make_ipa(tmp_path / "a.ipa")
+        r = self._run(sess_path, "--json", "sign", p, str(tmp_path / "out.ipa"))
+        assert r.exit_code == 1
+        assert "No Apple ID" in r.output
+
+    def test_place_pairing_without_device(self, sess_path):
+        r = self._run(sess_path, "--json", "device", "place-pairing", "SideStore")
+        assert r.exit_code == 1
+        assert "No device" in r.output
 
     def test_install_without_device(self, sess_path, tmp_path):
         p = make_ipa(tmp_path / "a.ipa")

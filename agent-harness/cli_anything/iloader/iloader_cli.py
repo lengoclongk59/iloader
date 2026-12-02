@@ -1,6 +1,7 @@
 """cli-anything-iloader: agent-friendly CLI for the iloader sideloader."""
 
 import json
+import os
 import shlex
 import sys
 
@@ -162,12 +163,53 @@ def device():
     """Connected iOS devices (via usbmuxd)."""
 
 
+def _device_udid(udid):
+    target = udid or get_session().state["device"]
+    if not target:
+        raise ValueError("No device: pass --udid or run `session select-device`")
+    return target
+
+
 @device.command("list")
 @guarded
 @click.pass_context
 def device_list(ctx):
     """List devices reported by usbmuxd."""
     emit(ctx, backend.run_helper(["devices"]))
+
+
+@device.command("export-pairing")
+@click.argument("output", default="pairingFile.plist", type=click.Path(dir_okay=False))
+@click.option("--udid", default=None, help="Target device (default: session device)")
+@click.option("--force", is_flag=True, help="Overwrite an existing file")
+@guarded
+@click.pass_context
+def device_export_pairing(ctx, output, udid, force):
+    """Export the device pairing file (grants access to the device; keep it private)."""
+    target = _device_udid(udid)
+    output = os.path.abspath(output)
+    if os.path.exists(output) and not force:
+        raise ValueError(f"{output} exists; pass --force to overwrite")
+    emit(ctx, backend.run_helper(["export-pairing", output, "--udid", target]))
+
+
+@device.command("pairing-apps")
+@click.option("--udid", default=None, help="Target device (default: session device)")
+@guarded
+@click.pass_context
+def device_pairing_apps(ctx, udid):
+    """List installed apps that take a pairing file (SideStore, StikDebug, ...)."""
+    emit(ctx, backend.run_helper(["pairing-apps", "--udid", _device_udid(udid)]))
+
+
+@device.command("place-pairing")
+@click.argument("app")
+@click.option("--udid", default=None, help="Target device (default: session device)")
+@guarded
+@click.pass_context
+def device_place_pairing(ctx, app, udid):
+    """Write the pairing file into APP (name or bundle id from `device pairing-apps`)."""
+    emit(ctx, backend.run_helper(["place-pairing", app, "--udid", _device_udid(udid)]))
 
 
 # ---- ipa -------------------------------------------------------------------
@@ -258,14 +300,32 @@ def install(ctx, ipa_path, udid):
     """Sign with the Apple ID and install an IPA on the device."""
     info = ipa_mod.inspect_ipa(ipa_path)
     sess = get_session()
-    target = udid or sess.state["device"]
-    if not target:
-        raise ValueError("No device: pass --udid or run `session select-device`")
+    target = _device_udid(udid)
     result = backend.run_helper(
         ["install", ipa_path, "--udid", target] + _acct_args(), timeout=900
     )
     sess.record({"ipa": info["path"], "bundle_id": info["bundle_id"], "udid": target})
     emit(ctx, result)
+
+
+@cli.command("sign")
+@click.argument("ipa_path", type=click.Path())
+@click.argument("output", required=False, type=click.Path(dir_okay=False))
+@click.option("--udid", default=None, help="Register this device on the team first (default: session device)")
+@click.option("--force", is_flag=True, help="Overwrite an existing output file")
+@guarded
+@click.pass_context
+def sign(ctx, ipa_path, output, udid, force):
+    """Sign an IPA with the Apple ID without installing it (default OUTPUT: <name>-signed.ipa)."""
+    info = ipa_mod.inspect_ipa(ipa_path)
+    output = os.path.abspath(output or os.path.splitext(ipa_path)[0] + "-signed.ipa")
+    if os.path.exists(output) and not force:
+        raise ValueError(f"{output} exists; pass --force to overwrite")
+    target = udid or get_session().state["device"]
+    args = ["sign", info["path"]] + (["--udid", target] if target else []) + _acct_args()
+    result = backend.run_helper(args, timeout=900)
+    signed = ipa_mod.pack_signed_app(result["signed_app"], info["path"], output)
+    emit(ctx, {**signed, "udid": target, "special": result["special"]})
 
 
 # ---- repl ------------------------------------------------------------------

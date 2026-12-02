@@ -46,6 +46,7 @@ Sideload IPAs to iOS devices with iloader's isideload/idevice engine.
 | Command | Description |
 |---------|-------------|
 | `install` | Sign with the Apple ID and install an IPA on the device. |
+| `sign` | Sign an IPA with the Apple ID without installing it (`sign IPA [OUTPUT] [--udid] [--force]`). |
 | `repl` | Interactive REPL (default when no subcommand is given). |
 
 ### Session

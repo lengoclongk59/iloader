@@ -52,6 +52,7 @@ cli-anything-iloader session select-device <UDID>
 cli-anything-iloader ipa info app.ipa
 cli-anything-iloader ipa fetch-sidestore --dest ./dl
 ILOADER_PASSWORD=... cli-anything-iloader install app.ipa
+ILOADER_PASSWORD=... cli-anything-iloader sign app.ipa app-signed.ipa --udid <UDID>
 ILOADER_PASSWORD=... cli-anything-iloader account certs
 ILOADER_PASSWORD=... cli-anything-iloader account revoke-cert <serial> --yes
 ```

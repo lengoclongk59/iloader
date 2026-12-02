@@ -3,6 +3,7 @@
 import os
 import plistlib
 import re
+import shutil
 import ssl
 import urllib.request
 import zipfile
@@ -58,6 +59,35 @@ def inspect_ipa(path: str) -> dict:
             "min_ios": info.get("MinimumOSVersion"),
             "extensions": extensions,
         }
+
+
+def pack_signed_app(app_dir: str, source_ipa: str, output: str) -> dict:
+    """Zip a signed ``Payload/<name>.app`` directory into ``output`` and delete the extraction.
+
+    Unix modes are copied from ``source_ipa`` entries of the same name, since an archive
+    written on Windows would otherwise drop the executable bits.
+    """
+    app_dir = os.path.abspath(app_dir)
+    payload = os.path.dirname(app_dir)
+    if os.path.basename(payload) != "Payload" or not app_dir.endswith(".app"):
+        raise ValueError(f"Unexpected signed app location: {app_dir}")
+    with zipfile.ZipFile(source_ipa) as src:
+        modes = {i.filename.rstrip("/"): i.external_attr for i in src.infolist()}
+    root = os.path.dirname(payload)
+    part = output + ".part"
+    with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED) as zf:
+        for dirpath, _dirs, files in os.walk(app_dir):
+            for name in files:
+                full = os.path.join(dirpath, name)
+                arc = os.path.relpath(full, root).replace(os.sep, "/")
+                info = zipfile.ZipInfo.from_file(full, arc)
+                info.external_attr = modes.get(arc, 0o644 << 16)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                with open(full, "rb") as f:
+                    zf.writestr(info, f.read())
+    os.replace(part, output)
+    shutil.rmtree(root, ignore_errors=True)
+    return inspect_ipa(output)
 
 
 def download_sidestore(
