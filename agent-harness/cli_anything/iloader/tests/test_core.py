@@ -3,6 +3,7 @@
 import json
 import os
 import plistlib
+import subprocess
 import zipfile
 
 import pytest
@@ -218,8 +219,149 @@ class TestCli:
         assert r.exit_code == 1
         assert "No device" in r.output
 
+    def test_export_pairing_forwards_absolute_path_and_session_device(
+        self, sess_path, tmp_path, monkeypatch
+    ):
+        calls = []
+        monkeypatch.setattr(backend, "run_helper", lambda args, timeout=300: calls.append((args, timeout)) or {})
+        monkeypatch.chdir(tmp_path)
+        self._run(sess_path, "session", "select-device", "U1")
+        r = self._run(sess_path, "--json", "device", "export-pairing")
+        assert r.exit_code == 0, r.output
+        out = os.path.join(str(tmp_path), "pairingFile.plist")
+        # Waiting on the device's Trust prompt needs more than the default 300 s.
+        assert calls == [(["export-pairing", out, "--udid", "U1"], 900)]
+
+    def test_helper_timeout_is_a_clean_json_error(self, sess_path, monkeypatch):
+        def slow(cmd, **kwargs):
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+        monkeypatch.setattr(backend, "find_helper", lambda: "iloader-helper")
+        monkeypatch.setattr(backend.subprocess, "run", slow)
+        r = self._run(sess_path, "--json", "device", "place-pairing", "SideStore", "--udid", "U1")
+        assert r.exit_code == 1
+        assert json.loads(r.stdout) == {"error": "helper `place-pairing` timed out after 900s"}
+        assert "tap Trust" in r.stderr, "the hint must stay off stdout, which carries the JSON"
+
+    def test_export_pairing_forwards_force(self, sess_path, tmp_path, monkeypatch):
+        calls = []
+        monkeypatch.setattr(backend, "run_helper", lambda args, timeout=300: calls.append(args) or {})
+        out = tmp_path / "p.plist"
+        out.write_text("old")
+        r = self._run(sess_path, "--json", "device", "export-pairing", str(out), "--udid", "U1", "--force")
+        assert r.exit_code == 0, r.output
+        assert calls == [["export-pairing", str(out), "--udid", "U1", "--force"]]
+
+    @pytest.mark.parametrize(
+        "bundle_id, embeds", [("com.rileytestut.AltStore", True), ("com.example.app", False)]
+    )
+    def test_install_embeds_full_pairing_only_for_altstore(
+        self, sess_path, tmp_path, monkeypatch, bundle_id, embeds
+    ):
+        calls = []
+        monkeypatch.setattr(backend, "run_helper", lambda args, timeout=300: calls.append((args, timeout)) or {})
+        monkeypatch.setenv("ILOADER_PASSWORD", "pw")
+        self._run(sess_path, "session", "set-account", "a@b.c")
+        p = make_ipa(tmp_path / "a.ipa", bundle_id=bundle_id)
+        r = self._run(sess_path, "--json", "install", p, "--udid", "U1")
+        assert r.exit_code == 0, r.output
+        [(args, timeout)] = calls
+        assert ("--embed-pairing" in args) == embeds
+        assert timeout == 900
+        assert ("tap Trust" in r.stderr) == embeds, "only AltStore can wait for Trust"
+
+    def test_repl_split_keeps_windows_paths(self):
+        from cli_anything.iloader.iloader_cli import _split_line
+
+        line = r'device export-pairing C:\Users\me\p.plist --out "C:\My Dir\x.plist"'
+        assert _split_line(line, windows=True) == [
+            "device", "export-pairing", r"C:\Users\me\p.plist", "--out", r"C:\My Dir\x.plist",
+        ]
+        # Quotes inside a word are removed and group spaces, as in the one-shot CLI.
+        line = r'ipa fetch-sidestore --dest="C:\My Dir" --anisette="ani.sidestore.io" "" # x'
+        assert _split_line(line, windows=True) == [
+            "ipa", "fetch-sidestore", r"--dest=C:\My Dir", "--anisette=ani.sidestore.io", "", "#", "x",
+        ]
+        assert _split_line("ipa info 'a b.ipa'", windows=False) == ["ipa", "info", "a b.ipa"]
+        with pytest.raises(ValueError):
+            _split_line('ipa info "a b.ipa', windows=True)
+
+    def test_repl_survives_unclosed_quote_and_saves(self, sess_path, monkeypatch):
+        from cli_anything.iloader.utils import repl_skin
+
+        lines = iter(["session select-device U9", 'ipa info "a b.ipa'])
+        errors = []
+
+        class FakeSkin:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def get_input(self, *args, **kwargs):
+                try:
+                    return next(lines)
+                except StopIteration:
+                    raise EOFError
+
+            def error(self, message):
+                errors.append(message)
+
+            def __getattr__(self, name):
+                return lambda *args, **kwargs: None
+
+        from cli_anything.iloader import iloader_cli
+
+        monkeypatch.setattr(repl_skin, "ReplSkin", FakeSkin)
+        # repl() sets this global; restore it so later tests auto-save again.
+        monkeypatch.setattr(iloader_cli, "_repl_mode", False)
+        r = self._run(sess_path, "repl")
+        assert r.exit_code == 0, r.output
+        assert errors and "quotation" in errors[0]
+        assert json.load(open(sess_path))["device"] == "U9"
+
     def test_install_without_device(self, sess_path, tmp_path):
         p = make_ipa(tmp_path / "a.ipa")
         r = self._run(sess_path, "--json", "install", p)
+        assert r.exit_code == 1
+        assert "No device" in r.output
+
+    def _fake_sidestore(self, monkeypatch, tmp_path, fail_pairing=False):
+        """Stub the download and helper; return the list of helper calls."""
+        calls = []
+
+        def fake_download(dest, flavor, nightly, max_bytes=None):
+            bundle_id = "com.kdt.livecontainer" if flavor == "livecontainer" else "com.SideStore.SideStore"
+            path = make_ipa(os.path.join(dest, "SideStore.ipa"), bundle_id=bundle_id)
+            return {"url": f"https://x/{flavor}", "path": path, "size": 1, "complete": True}
+
+        def fake_helper(args, timeout=300):
+            calls.append(args)
+            if args[0] == "place-pairing" and fail_pairing:
+                raise backend.BackendError("house arrest failed")
+            return {"bundleId": "com.SideStore.SideStore.TEAM"} if args[0] == "place-pairing" else {"installed": args[1], "teamId": "TEAM"}
+
+        monkeypatch.setattr(ipa_mod, "download_sidestore", fake_download)
+        monkeypatch.setattr(backend, "run_helper", fake_helper)
+        monkeypatch.setenv("ILOADER_PASSWORD", "pw")
+        return calls
+
+    def test_install_sidestore_installs_then_places_pairing(self, sess_path, tmp_path, monkeypatch):
+        calls = self._fake_sidestore(monkeypatch, tmp_path)
+        self._run(sess_path, "session", "set-account", "a@b.c")
+        r = self._run(sess_path, "--json", "install-sidestore", "--live-container", "--udid", "U1")
+        assert r.exit_code == 0, r.output
+        assert [c[0] for c in calls] == ["install", "place-pairing"]
+        # By bundle id, so a same-named copy from another Apple ID cannot make it ambiguous.
+        assert calls[1][:2] == ["place-pairing", "com.kdt.livecontainer.TEAM"]
+        assert json.load(open(sess_path))["history"][-1]["bundle_id"] == "com.kdt.livecontainer"
+
+    def test_install_sidestore_pairing_failure_says_install_succeeded(self, sess_path, tmp_path, monkeypatch):
+        self._fake_sidestore(monkeypatch, tmp_path, fail_pairing=True)
+        self._run(sess_path, "session", "set-account", "a@b.c")
+        r = self._run(sess_path, "--json", "install-sidestore", "--udid", "U1")
+        assert r.exit_code == 1
+        assert "was installed" in r.output and "device place-pairing com.SideStore.SideStore.TEAM" in r.output
+
+    def test_reset_pairing_without_device(self, sess_path):
+        r = self._run(sess_path, "--json", "device", "reset-pairing")
         assert r.exit_code == 1
         assert "No device" in r.output

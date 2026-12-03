@@ -12,7 +12,7 @@
 | `core/session.py` | defaults, mutate, undo/redo, save/load round-trip, history cap, status (no password leak) | missing file, empty undo stack, redo cleared after new mutation |
 | `core/ipa.py` | `inspect_ipa` on a synthetic IPA (bundle id, version, extensions) | missing file, non-zip, zip without Info.plist |
 | `utils/iloader_backend.py` | helper discovery, `account_args` validation | missing helper, missing email, missing `ILOADER_PASSWORD` |
-| `iloader_cli.py` | `--json` output, `--dry-run` does not save, auto-save does, revoke/delete refuse without `--yes` | install without device |
+| `iloader_cli.py` | `--json` output, `--dry-run` does not save, auto-save does, revoke/delete refuse without `--yes` | install without device; pairing commands without device, export-pairing forwarding (absolute path, session device, 900 s timeout), helper timeout as a JSON error |
 
 ## E2E Test Plan
 

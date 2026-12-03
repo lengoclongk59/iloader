@@ -46,6 +46,8 @@ Sideload IPAs to iOS devices with iloader's isideload/idevice engine.
 | Command | Description |
 |---------|-------------|
 | `install` | Sign with the Apple ID and install an IPA on the device. |
+| `sign` | Sign an IPA with the Apple ID without installing it (`sign IPA [OUTPUT] [--udid] [--force]`). |
+| `install-sidestore` | Download, install and pair SideStore in one step (`[--nightly] [--live-container] [--udid]`). |
 | `repl` | Interactive REPL (default when no subcommand is given). |
 
 ### Session
@@ -60,14 +62,21 @@ Session state: account, anisette server, selected device.
 | `undo` | Undo the last session change. |
 | `redo` | Redo the last undone session change. |
 | `anisette-servers` | List known anisette servers. |
+| `reset-anisette` | Forget the CLI's own anisette identity (the GUI's is untouched). |
 
 ### Device
 
 Connected iOS devices (via usbmuxd).
 
+`export-pairing`, `place-pairing`, `install-sidestore` and `install` of AltStore build the pairing file. On iOS 17.4+ the first one per device waits (up to 15 minutes) for the user to unlock the device and tap Trust; ask the user to do so before running it.
+
 | Command | Description |
 |---------|-------------|
-| `list` | List devices reported by usbmuxd. |
+| `list` | List devices reported by usbmuxd (`rppairingCached` shows a cached RemotePairing record). |
+| `export-pairing` | Write the device pairing file to a path (`[OUTPUT] [--udid] [--force]`); keep it private. |
+| `pairing-apps` | List installed apps that take a pairing file, with bundle ids (`[--udid]`). |
+| `place-pairing` | Write the pairing file into an app by name or bundle id (`APP [--udid]`); a name several installed copies share needs the bundle id. |
+| `reset-pairing` | Forget the cached RemotePairing record and rotate the host name (`[--udid]`). |
 
 ### Ipa
 

@@ -52,6 +52,12 @@ cli-anything-iloader session select-device <UDID>
 cli-anything-iloader ipa info app.ipa
 cli-anything-iloader ipa fetch-sidestore --dest ./dl
 ILOADER_PASSWORD=... cli-anything-iloader install app.ipa
+ILOADER_PASSWORD=... cli-anything-iloader install-sidestore [--nightly] [--live-container]
+cli-anything-iloader device export-pairing pairingFile.plist   # tap Trust on the device if asked
+cli-anything-iloader device pairing-apps
+cli-anything-iloader device place-pairing SideStore             # or a bundle id
+cli-anything-iloader device reset-pairing      # re-pair on the next export / place
+cli-anything-iloader session reset-anisette    # new anisette identity on the next login
 ILOADER_PASSWORD=... cli-anything-iloader sign app.ipa app-signed.ipa --udid <UDID>
 ILOADER_PASSWORD=... cli-anything-iloader account certs
 ILOADER_PASSWORD=... cli-anything-iloader account revoke-cert <serial> --yes

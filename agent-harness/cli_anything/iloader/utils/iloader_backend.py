@@ -38,7 +38,10 @@ def find_helper() -> str:
 def run_helper(args: list[str], timeout: int = 300) -> dict:
     """Run a helper command and return its ``data`` payload; raise BackendError otherwise."""
     cmd = [find_helper()] + args
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise BackendError(f"helper `{args[0]}` timed out after {timeout}s")
     try:
         doc = json.loads(proc.stdout.strip().splitlines()[-1])
     except (IndexError, json.JSONDecodeError):

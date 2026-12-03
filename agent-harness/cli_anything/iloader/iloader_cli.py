@@ -4,6 +4,7 @@ import json
 import os
 import shlex
 import sys
+import tempfile
 
 import click
 
@@ -12,6 +13,10 @@ from cli_anything.iloader.core.session import ANISETTE_SERVERS, Session
 from cli_anything.iloader.utils import iloader_backend as backend
 
 __version__ = "1.0.0"
+
+# Bundle id isideload treats as AltStore (`SpecialApp::AltStore`), the one app it embeds the
+# pairing file into.
+ALTSTORE_BUNDLE_ID = "com.rileytestut.AltStore"
 
 _session: Session | None = None
 _repl_mode = False
@@ -157,6 +162,14 @@ def anisette_servers(ctx):
     emit(ctx, ANISETTE_SERVERS)
 
 
+@session.command("reset-anisette")
+@guarded
+@click.pass_context
+def reset_anisette(ctx):
+    """Forget the CLI's anisette identity (not the GUI's); the next login provisions a new one."""
+    emit(ctx, backend.run_helper(["reset-anisette"]))
+
+
 # ---- device ----------------------------------------------------------------
 @cli.group()
 def device():
@@ -170,11 +183,21 @@ def _device_udid(udid):
     return target
 
 
+def _pairing_helper(args):
+    """Run a helper command that builds the pairing file.
+
+    The first RemotePairing on iOS 17.4+ waits for the user to tap Trust on the device,
+    so this says so up front and allows as long as `install` does.
+    """
+    click.echo("If the device asks, unlock it and tap Trust, then enter the passcode.", err=True)
+    return backend.run_helper(args, timeout=900)
+
+
 @device.command("list")
 @guarded
 @click.pass_context
 def device_list(ctx):
-    """List devices reported by usbmuxd."""
+    """List devices reported by usbmuxd (rppairingCached: a RemotePairing record is cached)."""
     emit(ctx, backend.run_helper(["devices"]))
 
 
@@ -190,7 +213,8 @@ def device_export_pairing(ctx, output, udid, force):
     output = os.path.abspath(output)
     if os.path.exists(output) and not force:
         raise ValueError(f"{output} exists; pass --force to overwrite")
-    emit(ctx, backend.run_helper(["export-pairing", output, "--udid", target]))
+    # The helper re-checks atomically, after the device may have waited for Trust.
+    emit(ctx, _pairing_helper(["export-pairing", output, "--udid", target] + (["--force"] if force else [])))
 
 
 @device.command("pairing-apps")
@@ -209,7 +233,16 @@ def device_pairing_apps(ctx, udid):
 @click.pass_context
 def device_place_pairing(ctx, app, udid):
     """Write the pairing file into APP (name or bundle id from `device pairing-apps`)."""
-    emit(ctx, backend.run_helper(["place-pairing", app, "--udid", _device_udid(udid)]))
+    emit(ctx, _pairing_helper(["place-pairing", app, "--udid", _device_udid(udid)]))
+
+
+@device.command("reset-pairing")
+@click.option("--udid", default=None, help="Target device (default: session device)")
+@guarded
+@click.pass_context
+def device_reset_pairing(ctx, udid):
+    """Forget the cached RemotePairing record; the next export pairs again under a new host name."""
+    emit(ctx, backend.run_helper(["reset-pairing", "--udid", _device_udid(udid)]))
 
 
 # ---- ipa -------------------------------------------------------------------
@@ -301,9 +334,12 @@ def install(ctx, ipa_path, udid):
     info = ipa_mod.inspect_ipa(ipa_path)
     sess = get_session()
     target = _device_udid(udid)
-    result = backend.run_helper(
-        ["install", ipa_path, "--udid", target] + _acct_args(), timeout=900
-    )
+    args = ["install", ipa_path, "--udid", target] + _acct_args()
+    # isideload embeds the pairing file only into AltStore; give it the GUI's full one.
+    if info["bundle_id"] == ALTSTORE_BUNDLE_ID:
+        result = _pairing_helper(args + ["--embed-pairing"])
+    else:
+        result = backend.run_helper(args, timeout=900)
     sess.record({"ipa": info["path"], "bundle_id": info["bundle_id"], "udid": target})
     emit(ctx, result)
 
@@ -326,6 +362,50 @@ def sign(ctx, ipa_path, output, udid, force):
     result = backend.run_helper(args, timeout=900)
     signed = ipa_mod.pack_signed_app(result["signed_app"], info["path"], output)
     emit(ctx, {**signed, "udid": target, "special": result["special"]})
+
+
+@cli.command("install-sidestore")
+@click.option("--nightly", is_flag=True)
+@click.option("--live-container", is_flag=True, help="Install LiveContainer+SideStore instead")
+@click.option("--udid", default=None, help="Target device (default: session device)")
+@guarded
+@click.pass_context
+def install_sidestore(ctx, nightly, live_container, udid):
+    """Download, install and pair SideStore in one step, like the GUI's SideStore button."""
+    target = _device_udid(udid)
+    flavor = "livecontainer" if live_container else "sidestore"
+    acct = _acct_args()
+    with tempfile.TemporaryDirectory(prefix="iloader-sidestore-") as tmp:
+        download = ipa_mod.download_sidestore(tmp, flavor, nightly)
+        info = ipa_mod.inspect_ipa(download["path"])
+        result = backend.run_helper(["install", download["path"], "--udid", target] + acct, timeout=900)
+    get_session().record({"ipa": download["url"], "bundle_id": info["bundle_id"], "udid": target})
+    # The pairing file goes into the app the IPA installs (LiveContainer hosts SideStore inside),
+    # named by bundle id: another copy installed with a different Apple ID shares its name.
+    app = f"{info['bundle_id']}.{result['teamId']}"
+    try:
+        pairing = _pairing_helper(["place-pairing", app, "--udid", target])
+    except backend.BackendError as e:
+        raise backend.BackendError(
+            f"{app} was installed, but placing the pairing file failed: {e}. "
+            f"Retry with: device place-pairing {app}"
+        ) from e
+    emit(ctx, {"download": download, "install": result, "pairing": pairing})
+
+
+def _split_line(line: str, windows: bool = os.name == "nt") -> list[str]:
+    r"""Split a REPL line like a shell, keeping backslashes literal on Windows.
+
+    POSIX shlex treats a backslash as an escape, which would turn C:\Users\me into C:Usersme.
+    Turning only the escape off keeps POSIX quoting, so --dest="C:\My Dir" still works.
+    """
+    if not windows:
+        return shlex.split(line)
+    lexer = shlex.shlex(line, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    lexer.escape = ""
+    return list(lexer)
 
 
 # ---- repl ------------------------------------------------------------------
@@ -355,7 +435,12 @@ def repl(ctx):
         if not line:
             continue
         try:
-            cli.main(args=shlex.split(line), prog_name="iloader", standalone_mode=False, obj=ctx.obj)
+            args = _split_line(line)
+        except ValueError as e:  # an unclosed quote; leaving the loop would drop unsaved changes
+            skin.error(str(e))
+            continue
+        try:
+            cli.main(args=args, prog_name="iloader", standalone_mode=False, obj=ctx.obj)
         except click.exceptions.Exit:
             pass
         except click.ClickException as e:
